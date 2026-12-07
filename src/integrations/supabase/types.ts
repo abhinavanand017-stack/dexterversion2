@@ -21,6 +21,7 @@ export type Database = {
           snapshot_date: string
           ticker: string
         }
+        ComputedFields: never
         Insert: {
           aum_cr?: number | null
           id?: number
@@ -71,6 +72,7 @@ export type Database = {
           w52_high: number | null
           w52_low: number | null
         }
+        ComputedFields: never
         Insert: {
           amc?: string | null
           aum_cr?: number | null
@@ -136,6 +138,7 @@ export type Database = {
           updated_at: string
           volume: number | null
         }
+        ComputedFields: never
         Insert: {
           day_change?: number | null
           day_change_pct?: number | null
@@ -169,6 +172,7 @@ export type Database = {
           w52_high: number | null
           w52_low: number | null
         }
+        ComputedFields: never
         Insert: {
           as_of?: string
           close?: number | null
@@ -231,6 +235,7 @@ export type Database = {
           ticker: string
           volume_vs_20d_avg: number | null
         }
+        ComputedFields: never
         Insert: {
           as_of?: string
           beta?: number | null
@@ -297,6 +302,7 @@ export type Database = {
           ticker: string
           universe_rank: number | null
         }
+        ComputedFields: never
         Insert: {
           as_of?: string
           company_name: string
@@ -338,6 +344,7 @@ export type Database = {
           constituent_count: number | null
           index_name: string | null
         }
+        ComputedFields: never
         Relationships: []
       }
       stock_screener_rows: {
@@ -375,6 +382,7 @@ export type Database = {
           w52_high: number | null
           w52_low: number | null
         }
+        ComputedFields: never
         Relationships: []
       }
     }
