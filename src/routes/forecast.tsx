@@ -18,6 +18,7 @@ import { FUNDS_UNIVERSE } from "@/lib/forecast/funds";
 import { runEnsemble, type EnsembleResult } from "@/lib/forecast/ensemble";
 import { buildCatalysts, type Catalyst } from "@/lib/forecast/catalysts";
 import { computeRobustness, type Robustness } from "@/lib/forecast/confidence";
+import { benchmarkFor, buildQuickTake, dataQuality, driftMonitor, fxSensitivity, invalidationLevel, longTermScenarios, riskStats, sectorMacroLever, walkForward } from "@/lib/forecast/research";
 import { allRecords, deriveWeights, logForecast, resolveForecasts, trackStats, type ForecastRecord } from "@/lib/forecast/trackRecord";
 
 export const Route = createFileRoute("/forecast")({
@@ -89,7 +90,7 @@ function useUniverse(): Asset[] {
 const POPULAR = ["stock:RELIANCE", "stock:TCS", "stock:HDFCBANK", "stock:INFY", "stock:BHARTIARTL", "stock:SBIN", "stock:BAJFINANCE", "index:^NSEI"];
 const LS_WATCH = "dx_fc_watch_v3";
 const LS_HIST = (sym: string) => `dexter_hist_${sym}`;
-const HIST_TTL_MS = 4 * 60 * 60 * 1000;
+const HIST_TTL_MS = 60 * 1000; // short TTL so the displayed price stays live; older cache is only a failure fallback
 
 // ── helpers ──
 function fmtINR(n: number | null | undefined, digits = 2): string {
@@ -118,7 +119,7 @@ function signalColor(sig: string): string {
 
 // ── Yahoo cache with sessionStorage ──
 interface CachedHist { ts: number; bars: { t: number; o: number; h: number; l: number; c: number; v: number }[]; meta: YahooMeta }
-interface YahooMeta { price?: number; prevClose?: number; dayHigh?: number; dayLow?: number; dayOpen?: number; volume?: number; w52High?: number; w52Low?: number; longName?: string; currency?: string }
+interface YahooMeta { price?: number; prevClose?: number; dayHigh?: number; dayLow?: number; dayOpen?: number; volume?: number; w52High?: number; w52Low?: number; longName?: string; currency?: string; splits?: Array<{ date: string; ratio: string }> }
 
 async function loadYahoo(symbol: string, force = false): Promise<{ bars: CachedHist["bars"]; meta: YahooMeta; cached: boolean; cachedAt: number } | null> {
   const key = LS_HIST(symbol);
@@ -135,7 +136,7 @@ async function loadYahoo(symbol: string, force = false): Promise<{ bars: CachedH
   }
   const r = await fetchYahooChart({ data: { symbol, range: "5y", interval: "1d" } });
   if (!r.ok || !r.bars.length) return fallback ? { bars: fallback.bars, meta: fallback.meta, cached: true, cachedAt: fallback.ts } : null;
-  const meta: YahooMeta = { price: r.price, prevClose: r.prevClose, dayHigh: r.dayHigh, dayLow: r.dayLow, dayOpen: r.dayOpen, volume: r.volume, w52High: r.w52High, w52Low: r.w52Low, longName: r.longName, currency: r.currency };
+  const meta: YahooMeta = { price: r.price, prevClose: r.prevClose, dayHigh: r.dayHigh, dayLow: r.dayLow, dayOpen: r.dayOpen, volume: r.volume, w52High: r.w52High, w52Low: r.w52Low, longName: r.longName, currency: r.currency, splits: r.splits ?? [] };
   try { sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), bars: r.bars, meta } satisfies CachedHist)); } catch { /* ignore */ }
   return { bars: r.bars, meta, cached: false, cachedAt: Date.now() };
 }
@@ -984,14 +985,26 @@ function QuantWorkbench({ slot, asset, result, horizon, currentPrice }: { slot: 
   ], [measuredCatalysts, robustness.regimeShift, result.targetDate]);
   const ensemble = useMemo(() => runEnsemble({ bars, technical: result, horizon, valuation, learned, catalystWidening: wideners }), [bars, result, horizon, valuation, learned, wideners]);
   const stats = useMemo(() => trackStats(records.filter((r) => r.ticker === asset.symbol)), [records, asset.symbol]);
+  const bench = benchmarkFor(seed?.sector ?? asset.meta, asset.kind);
+  const benchQ = useQuery({
+    queryKey: ["bench-hist", bench.symbol],
+    queryFn: async () => { const r = await fetchYahooChart({ data: { symbol: bench.symbol, range: "2y", interval: "1d" } }); return r.ok ? barsToOHLCV(r.bars) : null; },
+    staleTime: 30 * 60_000,
+  });
+  const risk = useMemo(() => riskStats(bars, asset.yahoo === bench.symbol ? null : benchQ.data ?? null, bench.label), [bars, benchQ.data, bench.label, bench.symbol, asset.yahoo]);
+  const quality = useMemo(() => dataQuality(bars, slot.meta?.splits ?? []), [bars, slot.meta?.splits]);
+  const drift = useMemo(() => driftMonitor(bars), [bars]);
+  const inval = useMemo(() => invalidationLevel(ensemble, result, currentPrice), [ensemble, result, currentPrice]);
+  const quickTake = useMemo(() => buildQuickTake({ horizonLabel: `${horizon}`, e: ensemble, r: result, price: currentPrice, risk, drift, catalysts, inval, fmt: (n) => fmtINR(n) }), [horizon, ensemble, result, currentPrice, risk, drift, catalysts, inval]);
+  const [advanced, setAdvanced] = useState(false);
 
   useEffect(() => {
     if (!bars.length || !ensemble.layers.length) return;
     resolveForecasts(asset.symbol, bars);
-    logForecast({ ticker: asset.symbol, sector: seed?.sector ?? asset.meta ?? "Unknown", horizon, modelKey: [...slot.appliedKeys].sort().join(","), maturityDate: result.targetDate, startPrice: currentPrice, layers: ensemble.layers.filter((l) => l.available).map((l) => ({ key: l.key, target: l.target, call: l.call })), ensembleTarget: ensemble.target, weightSource: ensemble.weightSource });
+    logForecast({ ticker: asset.symbol, sector: seed?.sector ?? asset.meta ?? "Unknown", horizon, modelKey: [...slot.appliedKeys].sort().join(","), maturityDate: result.targetDate, startPrice: currentPrice, layers: ensemble.layers.filter((l) => l.available).map((l) => ({ key: l.key, target: l.target, call: l.call })), ensembleTarget: ensemble.target, weightSource: ensemble.weightSource, invalidation: inval.level });
     const next = allRecords();
     setRecords((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
-  }, [asset.symbol, asset.meta, bars, currentPrice, ensemble.layers, ensemble.target, ensemble.weightSource, horizon, result.targetDate, seed?.sector, slot.appliedKeys]);
+  }, [asset.symbol, asset.meta, bars, currentPrice, ensemble.layers, ensemble.target, ensemble.weightSource, inval.level, horizon, result.targetDate, seed?.sector, slot.appliedKeys]);
 
   const radar = result.factors.map((f) => ({ factor: f.label.replace(/\s+/g, " "), score: Math.round((f.score + 1) * 50), neutral: 50 }));
   const activeCatalyst = measuredCatalysts[0];
@@ -1000,6 +1013,11 @@ function QuantWorkbench({ slot, asset, result, horizon, currentPrice }: { slot: 
   return <div className="space-y-3">
     {slot.cached && slot.cachedAt && <div className="rounded-lg px-3 py-2 text-xs" style={{ border: `1px solid ${AMBER}`, color: AMBER }}>Showing last available data as of {new Date(slot.cachedAt).toLocaleString("en-IN")}.</div>}
     {activeCatalyst && <div className="rounded-lg px-3 py-2 text-xs" style={{ border: `1px solid ${AMBER}`, color: AMBER }}>Cone widens ahead of {activeCatalyst.type} on {activeCatalyst.date}.</div>}
+    <QuickTakeCard take={quickTake} signal={ensemble.signal} horizon={horizon} badges={[
+      quality.splitsInWindow.length ? `Corporate action adjusted (${quality.splitsInWindow.map((x) => `${x.ratio} on ${x.date}`).join(", ")})` : "Split/bonus-adjusted series",
+      ...(quality.unexplainedGaps.length ? [`Unexplained >35% move on ${quality.unexplainedGaps.slice(-1)[0]}`] : []),
+      ...(drift.flagged ? ["Drift warning"] : []),
+    ]} />
     <ForecastChart result={result} ensemble={ensemble} catalysts={catalysts} currentPrice={currentPrice} />
     <div className="flex gap-1 overflow-x-auto" role="tablist" aria-label="Forecast analysis">
       {tabs.map((name) => <button key={name} onClick={() => setTab(name)} className="shrink-0 rounded-lg px-3 py-2 text-xs" style={{ border: `1px solid ${tab === name ? BLUE : BORDER}`, background: tab === name ? "rgba(55,138,221,0.15)" : "transparent", color: tab === name ? TEXT : MUTED }}>{name}</button>)}
@@ -1019,6 +1037,79 @@ function QuantWorkbench({ slot, asset, result, horizon, currentPrice }: { slot: 
     {tab === "Catalysts" && <div className="space-y-2">{catalysts.length ? catalysts.map((c) => <div key={c.id} className="rounded-xl p-3 flex gap-3" style={{ background: CARD, border: `1px solid ${BORDER}` }}><CalendarDays size={16} color={AMBER} /><div className="min-w-0"><div className="text-sm" style={{ color: TEXT }}>{c.title}</div><div className="text-[11px]" style={{ color: MUTED }}>{c.date} · {c.source} · {c.bias} · {c.magnitudeSource}</div></div></div>) : <div className="rounded-xl p-5 text-sm" style={{ background: CARD, border: `1px solid ${BORDER}`, color: MUTED }}>No explicitly dated, source-linked catalysts were found inside this horizon. No dates or impact estimates have been inferred.</div>}</div>}
     {tab === "Confidence" && <ConfidencePanel robustness={robustness} open={showBreakdown} onToggle={() => setShowBreakdown((v) => !v)} />}
     {tab === "Track Record" && <TrackRecordPanel records={stats.resolved} stats={stats.stats} ready={stats.ready} />}
+    <button onClick={() => setAdvanced((v) => !v)} className="w-full flex items-center justify-between rounded-xl px-4 py-3 text-sm" style={{ background: CARD, border: `1px solid ${BORDER}`, color: TEXT }} aria-expanded={advanced}>
+      <span className="flex items-center gap-2"><SlidersHorizontal size={15} color={BLUE} />Advanced research</span>{advanced ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+    </button>
+    {advanced && <AdvancedResearch bars={bars} asset={asset} sector={seed?.sector ?? asset.meta} result={result} risk={risk} drift={drift} inval={inval} records={stats.resolved} ready={stats.ready} />}
+  </div>;
+}
+
+type AdvTab = "Scenarios" | "Macro Context" | "Model Diagnostics" | "Track Record";
+function Chip({ children, tone = MUTED }: { children: React.ReactNode; tone?: string }) {
+  return <span className="inline-flex items-center rounded-full px-2 py-0.5 text-[10px]" style={{ border: `1px solid ${tone}`, color: tone }}>{children}</span>;
+}
+function QuickTakeCard({ take, signal, horizon, badges }: { take: ReturnType<typeof buildQuickTake>; signal: string; horizon: Horizon; badges: string[] }) {
+  return <div className="rounded-xl p-4 space-y-2" style={{ background: CARD, border: `1px solid ${BORDER}` }}>
+    <div className="flex items-center justify-between gap-2 flex-wrap"><div className="text-[10px] uppercase tracking-wider" style={{ color: MUTED }}>Dexter quick take · {horizon} model view</div><span className="rounded-md px-2 py-0.5 text-xs font-semibold" style={{ border: `1px solid ${signalColor(signal)}`, color: signalColor(signal) }}>{signal}</span></div>
+    <div className="text-sm" style={{ color: TEXT }}>{take.view}</div>
+    {take.drivers.length > 0 && <ul className="text-xs list-disc pl-4 space-y-0.5" style={{ color: MUTED }}>{take.drivers.map((d) => <li key={d}>{d}</li>)}</ul>}
+    <div className="text-xs" style={{ color: AMBER }}>What would change this view: {take.changeView}</div>
+    <div className="flex flex-wrap gap-1">{badges.map((b) => <Chip key={b} tone={b.startsWith("Drift") || b.startsWith("Unexplained") ? AMBER : MUTED}>{b}</Chip>)}</div>
+    <div className="text-[10px]" style={{ color: MUTED }}>Dexter's own model output, not third-party analyst consensus. Educational use only — not SEBI-registered investment advice.</div>
+  </div>;
+}
+function AdvancedResearch({ bars, asset, sector, result, risk, drift, inval, records, ready }: { bars: ReturnType<typeof barsToOHLCV>; asset: Asset; sector: string | undefined; result: EngineResult; risk: ReturnType<typeof riskStats>; drift: ReturnType<typeof driftMonitor>; inval: { level: number; side: string }; records: ForecastRecord[]; ready: boolean }) {
+  const [tab, setTab] = useState<AdvTab>("Scenarios");
+  const [show, setShow] = useState<Record<string, boolean>>({ bull: true, base: true, bear: true });
+  const lt = useMemo(() => longTermScenarios(bars), [bars]);
+  const wf = useMemo(() => {
+    const key = `dx_wf_${asset.symbol}_${new Date().toISOString().slice(0, 10)}`;
+    try { const c = sessionStorage.getItem(key); if (c) return JSON.parse(c) as ReturnType<typeof walkForward>; } catch { /* ignore */ }
+    const v = walkForward(bars); try { sessionStorage.setItem(key, JSON.stringify(v)); } catch { /* ignore */ }
+    return v;
+  }, [bars, asset.symbol]);
+  const lever = sectorMacroLever(sector, asset.name); const fx = fxSensitivity(sector, asset.name);
+  const colors = { bull: GREEN, base: BLUE, bear: RED } as const;
+  const chartData = lt.scenarios[0]?.points.map((p, i) => Object.fromEntries([["year", `${p.year}Y`], ...lt.scenarios.flatMap((s) => [[`${s.key}50`, s.points[i]?.p50], [`${s.key}Band`, [s.points[i]?.p16, s.points[i]?.p84]]])])) ?? [];
+  const top = [...result.factors].filter((f) => f.contribution != null).sort((a, b) => Math.abs(b.contribution ?? 0) - Math.abs(a.contribution ?? 0)).slice(0, 3);
+  const box = { background: CARD, border: `1px solid ${BORDER}` };
+  const stat = (l: string, v: string) => <div key={l} className="rounded-lg p-2" style={{ border: `1px solid ${BORDER}` }}><div className="text-[10px] uppercase" style={{ color: MUTED }}>{l}</div><div className="font-mono text-sm">{v}</div></div>;
+  const pct = (n: number | null) => n == null ? "Unavailable" : `${n.toFixed(1)}%`;
+  return <div className="space-y-3">
+    <div className="flex gap-1 overflow-x-auto">{(["Scenarios", "Macro Context", "Model Diagnostics", "Track Record"] as AdvTab[]).map((n) => <button key={n} onClick={() => setTab(n)} className="shrink-0 rounded-lg px-3 py-2 text-xs" style={{ border: `1px solid ${tab === n ? AMBER : BORDER}`, color: tab === n ? TEXT : MUTED }}>{n}</button>)}</div>
+    {tab === "Scenarios" && <div className="rounded-xl p-4 space-y-3" style={box}>
+      <div className="text-[10px] uppercase" style={{ color: MUTED }}>Long-term scenario Monte Carlo (GBM, 500 paths each, 16–84% bands)</div>
+      {lt.reason ? <div className="text-sm" style={{ color: MUTED }}>{lt.reason}</div> : <>
+        <div className="flex gap-2">{lt.scenarios.map((s) => <button key={s.key} onClick={() => setShow((v) => ({ ...v, [s.key]: !v[s.key] }))}><Chip tone={show[s.key] ? colors[s.key] : MUTED}>{s.key}</Chip></button>)}</div>
+        <ResponsiveContainer width="100%" height={260}><ComposedChart data={chartData}><CartesianGrid stroke={BORDER} /><XAxis dataKey="year" tick={{ fill: MUTED, fontSize: 10 }} /><YAxis tick={{ fill: MUTED, fontSize: 10 }} scale="log" domain={["auto", "auto"]} tickFormatter={(v: number) => fmtINR(v, 0)} width={70} /><Tooltip formatter={(v: unknown) => Array.isArray(v) ? `${fmtINR(v[0] as number, 0)} – ${fmtINR(v[1] as number, 0)}` : fmtINR(v as number, 0)} contentStyle={{ background: BG, border: `1px solid ${BORDER}` }} />
+          {lt.scenarios.filter((s) => show[s.key]).map((s) => [<Area key={`${s.key}b`} dataKey={`${s.key}Band`} stroke="none" fill={colors[s.key]} fillOpacity={0.12} />, <Line key={`${s.key}l`} dataKey={`${s.key}50`} stroke={colors[s.key]} dot={false} strokeWidth={2} />])}
+        </ComposedChart></ResponsiveContainer>
+        <div className="grid md:grid-cols-3 gap-2">{lt.scenarios.map((s) => <div key={s.key} className="rounded-lg p-3 text-xs" style={{ border: `1px solid ${BORDER}` }}><div className="capitalize font-semibold" style={{ color: colors[s.key] }}>{s.key}: {(s.drift * 100).toFixed(1)}% drift · {(s.vol * 100).toFixed(1)}% vol</div><div className="mt-1" style={{ color: MUTED }}>{s.assumption}</div><div className="mt-1 font-mono" style={{ color: TEXT }}>{s.points.map((p) => `${p.year}Y ${fmtINR(p.p50, 0)}`).join(" · ")}</div></div>)}</div>
+      </>}
+      <div className="text-xs" style={{ color: TEXT }}>Invalidation: base case is wrong on a daily close {inval.side} {fmtINR(inval.level)}.</div>
+    </div>}
+    {tab === "Macro Context" && <div className="rounded-xl p-4 space-y-2 text-sm" style={box}>
+      <Chip tone={AMBER}>Macro context unavailable</Chip>
+      <div style={{ color: MUTED }}>Macro context requires a connected economic-data source. RBI repo rate, CPI and GDP figures are not shown because none is connected — no figures are estimated.</div>
+      {lever && <div style={{ color: TEXT }}>Sector lever: {lever}</div>}
+      {fx && <div style={{ color: TEXT }}>Currency sensitivity: {fx}</div>}
+    </div>}
+    {tab === "Model Diagnostics" && <div className="space-y-3">
+      <div className="rounded-xl p-4" style={box}><div className="text-[10px] uppercase mb-2" style={{ color: MUTED }}>Risk profile (split/bonus-adjusted daily series)</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">{[stat("Vol 30d (ann.)", pct(risk.vol30)), stat("Vol 90d (ann.)", pct(risk.vol90)), stat("Vol 252d (ann.)", pct(risk.vol252)), stat(`Beta vs ${risk.benchmark}`, risk.beta == null ? "Unavailable" : risk.beta.toFixed(2)), stat("Correlation (12m)", risk.correlation == null ? "Unavailable" : risk.correlation.toFixed(2)), stat("52w position", pct(risk.pos52)), stat("20 / 50 DMA", `${risk.sma20 == null ? "—" : fmtINR(risk.sma20, 0)} / ${risk.sma50 == null ? "—" : fmtINR(risk.sma50, 0)}`), stat("200 DMA", risk.sma200 == null ? "Unavailable" : fmtINR(risk.sma200, 0))]}</div>
+        <div className="text-xs mt-2" style={{ color: MUTED }}>{risk.trend}</div>
+        <div className="mt-2"><Chip>Options-implied volatility unavailable — no options chain connected</Chip></div>
+      </div>
+      <div className="rounded-xl p-4 text-xs space-y-1" style={box}><div className="text-[10px] uppercase" style={{ color: MUTED }}>Walk-forward validation (expanding window, 1M horizon, cached daily)</div>
+        {wf.reason ? <div style={{ color: MUTED }}>{wf.reason}</div> : <div style={{ color: TEXT }}>{wf.origins} origins · direction hit rate {wf.hitRate?.toFixed(0)}% · mean target error {wf.avgErrorPct?.toFixed(1)}%</div>}
+      </div>
+      <div className="rounded-xl p-4 text-xs space-y-1" style={box}><div className="text-[10px] uppercase" style={{ color: MUTED }}>What's driving the 12-factor call</div>
+        <div className="flex flex-wrap gap-1">{top.map((f) => <Chip key={f.key} tone={signalColor(f.signal)}>{f.label} · {((f.contribution ?? 0) * 100).toFixed(1)}</Chip>)}</div>
+        <div style={{ color: MUTED }}>Weighted factor contributions from the live engine. Tree-model feature importances (RF/XGBoost/LightGBM/CatBoost) are not shown because those models are not trained in this page.</div>
+      </div>
+      <div className="rounded-xl p-4 text-xs" style={{ ...box, borderColor: drift.flagged ? AMBER : BORDER }}><div style={{ color: drift.flagged ? AMBER : TEXT }}>{drift.message}</div>{drift.recentVol != null && <div className="mt-1" style={{ color: MUTED }}>Recent 60d vol {drift.recentVol.toFixed(1)}% vs training {drift.trainingVol?.toFixed(1)}%; annualised mean return {drift.recentMean?.toFixed(1)}% vs {drift.trainingMean?.toFixed(1)}%.</div>}</div>
+    </div>}
+    {tab === "Track Record" && (ready || records.length ? <div className="rounded-xl overflow-hidden" style={{ border: `1px solid ${BORDER}` }}>{records.slice(-12).reverse().map((r) => { const o = r.outcome ?? (r.results?.ensemble?.correct ? "Hit" : "Missed"); return <div key={r.id} className="grid grid-cols-4 gap-2 px-3 py-2 text-xs" style={{ borderBottom: `1px solid ${BORDER}` }}><span>{r.horizon} · {r.maturityDate}</span><span className="font-mono">Target {fmtINR(r.ensembleTarget)}</span><span className="font-mono">Actual {fmtINR(r.actualPrice)}</span><span style={{ color: o === "Hit" ? GREEN : o === "Invalidated" ? AMBER : RED }}>{o}</span></div>; })}</div> : <div className="rounded-xl p-5 text-sm" style={{ ...box, color: MUTED }}>Not enough history yet — outcomes appear here as Hit / Missed / Invalidated once logged forecasts reach their horizon.</div>)}
   </div>;
 }
 
@@ -1029,7 +1120,7 @@ function ConfidencePanel({ robustness, open, onToggle }: { robustness: Robustnes
 
 function TrackRecordPanel({ records, stats, ready }: { records: ForecastRecord[]; stats: ReturnType<typeof trackStats>["stats"]; ready: boolean }) {
   if (!ready) return <div className="rounded-xl p-5" style={{ background: CARD, border: `1px solid ${BORDER}` }}><div style={{ color: TEXT }}>Track record building — check back after your first resolved forecasts</div><div className="text-xs mt-1" style={{ color: MUTED }}>{stats.ensemble.n}/5 resolved forecasts. Equal weights remain active until the minimum sample is reached.</div></div>;
-  return <div className="space-y-3"><div className="grid grid-cols-2 md:grid-cols-4 gap-2">{(["ensemble","technical","statistical","valuation"] as const).map((key) => <div key={key} className="rounded-xl p-3" style={{ background: CARD, border: `1px solid ${BORDER}` }}><div className="text-[10px] uppercase" style={{ color: MUTED }}>{key}</div><div className="font-mono text-lg">{stats[key].hitRate?.toFixed(1)}%</div><div className="text-[10px]" style={{ color: MUTED }}>n={stats[key].n}</div></div>)}</div><div className="rounded-xl overflow-hidden" style={{ border: `1px solid ${BORDER}` }}>{records.slice(-8).reverse().map((r) => <div key={r.id} className="grid grid-cols-3 gap-2 px-3 py-2 text-xs" style={{ borderBottom: `1px solid ${BORDER}` }}><span>{r.maturityDate}</span><span className="font-mono">Actual {fmtINR(r.actualPrice)}</span><span style={{ color: r.results?.ensemble?.correct ? GREEN : RED }}>{r.results?.ensemble?.correct ? "Direction correct" : "Direction missed"}</span></div>)}</div></div>;
+  return <div className="space-y-3"><div className="grid grid-cols-2 md:grid-cols-4 gap-2">{(["ensemble","technical","statistical","valuation"] as const).map((key) => <div key={key} className="rounded-xl p-3" style={{ background: CARD, border: `1px solid ${BORDER}` }}><div className="text-[10px] uppercase" style={{ color: MUTED }}>{key}</div><div className="font-mono text-lg">{stats[key].hitRate?.toFixed(1)}%</div><div className="text-[10px]" style={{ color: MUTED }}>n={stats[key].n}</div></div>)}</div><div className="rounded-xl overflow-hidden" style={{ border: `1px solid ${BORDER}` }}>{records.slice(-8).reverse().map((r) => <div key={r.id} className="grid grid-cols-3 gap-2 px-3 py-2 text-xs" style={{ borderBottom: `1px solid ${BORDER}` }}><span>{r.maturityDate}</span><span className="font-mono">Actual {fmtINR(r.actualPrice)}</span><span style={{ color: (r.outcome ?? (r.results?.ensemble?.correct ? "Hit" : "Missed")) === "Hit" ? GREEN : (r.outcome === "Invalidated" ? AMBER : RED) }}>{r.outcome ?? (r.results?.ensemble?.correct ? "Hit" : "Missed")}</span></div>)}</div></div>;
 }
 
 

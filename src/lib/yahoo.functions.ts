@@ -301,9 +301,9 @@ export const fetchYahooChart = createServerFn({ method: "GET" })
     range: input.range || "2y",
     interval: input.interval || "1d",
   }))
-  .handler(async ({ data }): Promise<{ ok: boolean; bars: YahooBar[]; currency?: string; longName?: string; price?: number; prevClose?: number; dayHigh?: number; dayLow?: number; dayOpen?: number; volume?: number; w52High?: number; w52Low?: number; error?: string }> => {
+  .handler(async ({ data }): Promise<{ ok: boolean; bars: YahooBar[]; currency?: string; longName?: string; price?: number; prevClose?: number; dayHigh?: number; dayLow?: number; dayOpen?: number; volume?: number; w52High?: number; w52Low?: number; splits?: Array<{ date: string; ratio: string }>; error?: string }> => {
     try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(data.symbol)}?interval=${data.interval}&range=${data.range}`;
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(data.symbol)}?interval=${data.interval}&range=${data.range}&events=split`;
       const res = await withTimeout(fetch(url, { headers: BROWSER_HEADERS }), 6000);
       if (!res.ok) return { ok: false, bars: [], error: `HTTP ${res.status}` };
       const json = await res.json() as {
@@ -311,6 +311,7 @@ export const fetchYahooChart = createServerFn({ method: "GET" })
           result?: Array<{
             meta?: { regularMarketPrice?: number; previousClose?: number; chartPreviousClose?: number; regularMarketDayHigh?: number; regularMarketDayLow?: number; regularMarketVolume?: number; fiftyTwoWeekHigh?: number; fiftyTwoWeekLow?: number; currency?: string; longName?: string; symbol?: string };
             timestamp?: number[];
+            events?: { splits?: Record<string, { date: number; numerator: number; denominator: number }> };
             indicators?: { quote?: Array<{ open: (number | null)[]; high: (number | null)[]; low: (number | null)[]; close: (number | null)[]; volume: (number | null)[] }> };
           }>;
           error?: { description?: string };
@@ -342,6 +343,7 @@ export const fetchYahooChart = createServerFn({ method: "GET" })
         volume: m?.regularMarketVolume ?? last?.v,
         w52High: m?.fiftyTwoWeekHigh,
         w52Low: m?.fiftyTwoWeekLow,
+        splits: Object.values(r?.events?.splits ?? {}).map((x) => ({ date: new Date(x.date * 1000).toISOString().slice(0, 10), ratio: `${x.numerator}:${x.denominator}` })),
       };
     } catch (e) {
       return { ok: false, bars: [], error: e instanceof Error ? e.message : "unknown" };
